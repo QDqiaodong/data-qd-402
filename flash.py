@@ -1,6 +1,8 @@
 """Transactional wear accounting, remapping and page retirement for a flash image."""
 
+import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -9,9 +11,33 @@ from contextlib import closing, contextmanager
 PAGE_SIZE = 32
 _BUSY_TIMEOUT = 5.0
 
+MOVE_PROTOCOL = 'flash-move/1'
+MOVE_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+MOVE_PAGE_LIMIT = 64
+
 
 class WornOut(ValueError):
     pass
+
+
+class MovePending(RuntimeError):
+    """A group logical is inside a handoff whose ownership is not settled yet."""
+
+    def __init__(self, logical=None, request_id=None):
+        self.logical = logical
+        self.request_id = request_id
+        super().__init__(
+            f'logical page {logical} is move-pending (request {request_id})')
+
+
+class Moved(KeyError):
+    """A group logical has been handed to another image; this image no longer serves it."""
+
+    def __init__(self, logical=None, request_id=None, target_id=None):
+        self.logical = logical
+        self.request_id = request_id
+        self.target_id = target_id
+        super().__init__(logical)
 
 
 def _proc_start(pid):
@@ -47,7 +73,7 @@ class Flash:
             if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
                 raise RuntimeError('requires SQLite WAL')
             db.executescript('''
-                CREATE TABLE IF NOT EXISTS geometry (id INTEGER PRIMARY KEY CHECK(id=1), physical INTEGER, endurance INTEGER);
+                CREATE TABLE IF NOT EXISTS geometry (id INTEGER PRIMARY KEY CHECK(id=1), physical INTEGER, endurance INTEGER, image_id TEXT);
                 CREATE TABLE IF NOT EXISTS pages (
                     id INTEGER PRIMARY KEY, writes INTEGER NOT NULL DEFAULT 0,
                     logical INTEGER UNIQUE, data BLOB,
@@ -68,11 +94,39 @@ class Flash:
                 CREATE TABLE IF NOT EXISTS retirement (
                     page INTEGER PRIMARY KEY, spare INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS move_requests (
+                    id TEXT PRIMARY KEY,
+                    target_id TEXT NOT NULL,
+                    logicals TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('busy','offered','moved','cancelled','failed')),
+                    result TEXT,
+                    error_type TEXT,
+                    error_message TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS move_logicals (
+                    request_id TEXT NOT NULL REFERENCES move_requests(id),
+                    logical INTEGER NOT NULL,
+                    phase TEXT NOT NULL CHECK(phase IN ('pending','done')),
+                    PRIMARY KEY (request_id, logical)
+                );
+                CREATE TABLE IF NOT EXISTS move_inbound (
+                    id TEXT PRIMARY KEY,
+                    source_id TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    logicals TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('accepted','cancelled')),
+                    created_at REAL NOT NULL
+                );
             ''')
-            # Migrate images created before retirement support.
+            # Migrate images created before move support.
             columns = {row[1] for row in db.execute('PRAGMA table_info(pages)')}
             if 'state' not in columns:
                 db.execute("ALTER TABLE pages ADD COLUMN state TEXT NOT NULL DEFAULT 'live'")
+            geometry_columns = {row[1] for row in db.execute('PRAGMA table_info(geometry)')}
+            if 'image_id' not in geometry_columns:
+                db.execute('ALTER TABLE geometry ADD COLUMN image_id TEXT')
             transient_cols = {row[1] for row in db.execute('PRAGMA table_info(transient)')}
             if transient_cols and 'writes' in transient_cols:
                 if db.execute('SELECT COUNT(*) FROM transient').fetchone()[0]:
@@ -92,12 +146,21 @@ class Flash:
                 raise ValueError('invalid flash geometry')
             elif expected is None:
                 expected = physical, endurance
-                db.execute('INSERT INTO geometry VALUES (1,?,?)', expected)
+                db.execute('INSERT INTO geometry(id, physical, endurance) VALUES (1,?,?)', expected)
                 db.executemany('INSERT INTO pages(id) VALUES (?)', ((n,) for n in range(physical)))
             elif expected != (physical, endurance):
                 raise ValueError('flash geometry is immutable')
             self.physical, self.endurance = expected
+            image_id = db.execute('SELECT image_id FROM geometry WHERE id=1').fetchone()[0]
+            if not image_id:
+                image_id = uuid.uuid4().hex
+                db.execute('UPDATE geometry SET image_id=? WHERE id=1', (image_id,))
+            self._image_id = image_id
             self._recover(db)
+
+    def image_id(self):
+        """Stable identifier of this image file, unchanged by reopen."""
+        return self._image_id
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT)
@@ -132,12 +195,37 @@ class Flash:
 
     # -- reads ------------------------------------------------------------
 
+    def _move_gate(self, db, logical):
+        """Return ('moved'|'pending', request_id) when a move owns the logical."""
+        row = db.execute('''
+            SELECT r.state, ml.request_id, ml.phase
+            FROM move_logicals ml
+            JOIN move_requests r ON r.id = ml.request_id
+            WHERE ml.logical = ?
+        ''', (logical,)).fetchone()
+        if row is None:
+            return None
+        state, request_id, phase = row
+        if state == 'moved' or phase == 'done':
+            return ('moved', request_id)
+        return ('pending', request_id)
+
     def read(self, logical):
         with closing(self.connect()) as db:
+            gate = self._move_gate(db, logical)
+            if gate is not None:
+                kind, request_id = gate
+                if kind == 'moved':
+                    raise Moved(logical, request_id, self._move_target(db, request_id))
+                raise MovePending(logical, request_id)
             row = db.execute('SELECT data FROM pages WHERE logical=?', (logical,)).fetchone()
         if row is None:
             raise KeyError(logical)
         return row[0]
+
+    def _move_target(self, db, request_id):
+        row = db.execute('SELECT target_id FROM move_requests WHERE id=?', (request_id,)).fetchone()
+        return row[0] if row else None
 
     def layout(self):
         with closing(self.connect()) as db:
@@ -237,6 +325,427 @@ class Flash:
                 db.execute('DELETE FROM retirement WHERE page=?', (page,))
                 break
             return self._retirement_status(db)
+
+    # -- page move (one-way handoff between two images) -------------------
+
+    @staticmethod
+    def _validate_logicals(logicals):
+        if isinstance(logicals, (str, bytes)):
+            raise ValueError('logicals must be a sequence of 1..64 logical page ids')
+        try:
+            items = list(logicals)
+        except TypeError as exc:
+            raise ValueError('logicals must be a sequence of 1..64 logical page ids') from exc
+        if not 1 <= len(items) <= MOVE_PAGE_LIMIT:
+            raise ValueError('a move group must contain between 1 and 64 logical pages')
+        ordered, seen = [], set()
+        for logical in items:
+            if type(logical) is not int or not 0 <= logical < 2**31:
+                raise ValueError(f'invalid logical page id: {logical!r}')
+            if logical in seen:
+                raise ValueError(f'move group contains duplicate logical page {logical}')
+            seen.add(logical)
+            ordered.append(logical)
+        return sorted(ordered)
+
+    @staticmethod
+    def _frame(payload):
+        return json.dumps(payload, separators=(',', ':')).encode('utf-8')
+
+    @staticmethod
+    def _decode_frame(message):
+        try:
+            if isinstance(message, str):
+                message = message.encode('utf-8')
+            return json.loads(bytes(message).decode('utf-8'))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError('invalid move message') from exc
+
+    @staticmethod
+    def _stored_error(error_type, message):
+        if error_type == 'WornOut':
+            return WornOut(message or 'target reported WornOut')
+        if error_type == 'ValueError':
+            return ValueError(message or 'target rejected the move')
+        return RuntimeError(message or error_type or 'move failed')
+
+    def _move_busy(self, db, logicals):
+        """True when a live batch has already changed a page of the group."""
+        marks = ','.join('?' for _ in logicals)
+        carrier = f'SELECT id FROM pages WHERE logical IN ({marks})'
+        row = db.execute(f'''
+            SELECT 1 FROM transient
+            WHERE logical IN ({marks})
+               OR target IN ({carrier})
+               OR old_page IN ({carrier})
+            LIMIT 1
+        ''', logicals + logicals + logicals).fetchone()
+        if row is not None:
+            return True
+        row = db.execute(f'''
+            SELECT 1 FROM batch_wear bw
+            WHERE bw.page IN ({carrier})
+            LIMIT 1
+        ''', logicals).fetchone()
+        return row is not None
+
+    def _prepare_offer(self, move_id, target_id, logicals):
+        """Bind/resume the request and arm the source-side pending markers.
+
+        Returns (status, payload): status is 'busy' or 'send'; payload is the
+        {logical: bytes} confirmed image when status is 'send'.
+        """
+        now = time.time()
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            self._recover(db)
+            record = db.execute(
+                'SELECT target_id, logicals, state, error_type, error_message '
+                'FROM move_requests WHERE id=?', (move_id,)).fetchone()
+            if record is not None:
+                bound_target, bound_logicals, state, error_type, error_message = record
+                if bound_target != target_id or json.loads(bound_logicals) != logicals:
+                    raise ValueError(
+                        f'request id {move_id} is already bound to a different '
+                        'target or page set')
+                if state == 'moved':
+                    return ('terminal', 'moved')
+                if state == 'cancelled':
+                    return ('terminal', 'cancelled')
+                if state == 'failed':
+                    raise self._stored_error(error_type, error_message)
+                if state == 'offered':
+                    # Continuation after a lost receipt / reopened call: the
+                    # markers are already armed; re-send the offer (the target
+                    # dedupes by id) and refresh the confirmed bytes.
+                    pass
+                # state == 'busy': re-check whether the blocking batch ended.
+            else:
+                # Only a request that has actually entered the protocol (offer
+                # armed and about to be / already exchanged) occupies the single
+                # pending-handoff slot. A 'busy' pre-flight result holds no
+                # occupancy and its id remains retryable.
+                pending = db.execute(
+                    "SELECT id FROM move_requests WHERE state='offered' LIMIT 1").fetchone()
+                if pending is not None:
+                    raise ValueError(
+                        f'another move request {pending[0]} is still pending on this image')
+                for logical in logicals:
+                    if db.execute('SELECT 1 FROM pages WHERE logical=?',
+                                  (logical,)).fetchone() is None:
+                        raise KeyError(logical)
+                db.execute('''INSERT INTO move_requests(
+                               id, target_id, logicals, state, created_at, updated_at)
+                               VALUES (?,?,?,?,?,?)''',
+                           (move_id, target_id, json.dumps(logicals), 'busy', now, now))
+                state = 'busy'
+
+            if state == 'busy' and self._move_busy(db, logicals):
+                db.execute("UPDATE move_requests SET state='busy', updated_at=? WHERE id=?",
+                           (now, move_id))
+                return ('busy', None)
+
+            payload = {}
+            for logical in logicals:
+                row = db.execute('SELECT data FROM pages WHERE logical=?',
+                                 (logical,)).fetchone()
+                if row is None:
+                    raise KeyError(logical)
+                payload[logical] = row[0]
+
+            db.execute("UPDATE move_requests SET state='offered', updated_at=? WHERE id=?",
+                       (now, move_id))
+            for logical in logicals:
+                db.execute('''INSERT INTO move_logicals(request_id, logical, phase)
+                              VALUES (?,?, 'pending')
+                              ON CONFLICT(request_id, logical)
+                              DO UPDATE SET phase='pending' ''',
+                           (move_id, logical))
+            return ('send', payload)
+
+    def _source_complete(self, move_id):
+        """Confirm the handoff on the source: report Moved and release carriers."""
+        now = time.time()
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            self._recover(db)
+            record = db.execute('SELECT logicals, state FROM move_requests WHERE id=?',
+                                (move_id,)).fetchone()
+            if record is None:
+                return
+            logicals = json.loads(record[0])
+            for logical in logicals:
+                row = db.execute('SELECT id FROM pages WHERE logical=?',
+                                 (logical,)).fetchone()
+                if row is not None:
+                    page = row[0]
+                    retirement = db.execute(
+                        'SELECT spare FROM retirement WHERE page=?', (page,)).fetchone()
+                    if retirement is not None:
+                        # The original carrier was awaiting permanent retirement:
+                        # honour it now and drop the registration so its unused
+                        # reserved spare returns to the free pool.
+                        db.execute('''UPDATE pages SET logical=NULL, data=NULL,
+                                             state='retired' WHERE id=?''', (page,))
+                        db.execute('DELETE FROM retirement WHERE page=?', (page,))
+                    else:
+                        # Release the carrier for reuse; accumulated wear stays.
+                        db.execute('UPDATE pages SET logical=NULL, data=NULL WHERE id=?',
+                                   (page,))
+                db.execute('''INSERT INTO move_logicals(request_id, logical, phase)
+                              VALUES (?,?, 'done')
+                              ON CONFLICT(request_id, logical)
+                              DO UPDATE SET phase='done' ''', (move_id, logical))
+            db.execute('''UPDATE move_requests SET state='moved', result='moved',
+                          error_type=NULL, error_message=NULL, updated_at=? WHERE id=?''',
+                       (now, move_id))
+
+    def _source_cancel(self, move_id):
+        now = time.time()
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM move_logicals WHERE request_id=?', (move_id,))
+            db.execute("""UPDATE move_requests SET state='cancelled', result='cancelled',
+                          error_type=NULL, error_message=NULL, updated_at=? WHERE id=?""",
+                       (now, move_id))
+
+    def _source_fail(self, move_id, error_type, message):
+        now = time.time()
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM move_logicals WHERE request_id=?', (move_id,))
+            db.execute("""UPDATE move_requests SET state='failed', result=NULL,
+                          error_type=?, error_message=?, updated_at=? WHERE id=?""",
+                       (error_type, message, now, move_id))
+
+    def move_pages(self, move_id, target_id, logicals, exchange):
+        """Initiate or resume the one-way handoff of ``logicals`` to target.
+
+        ``exchange`` delivers a protocol frame to the target's
+        :meth:`accept_move` and returns its byte reply; it may raise
+        ``ConnectionError``. Frames and replies may be late or duplicated.
+        Returns ``"busy"`` when an open batch has touched the group (retry with
+        the same id) or ``"moved"`` on completion / replay of a finished request.
+        Target rejections are re-raised as ``WornOut`` or ``ValueError``.
+        """
+        if not isinstance(move_id, str) or not MOVE_ID_RE.fullmatch(move_id):
+            raise ValueError('move request id must be 32 lowercase hex characters')
+        if not isinstance(target_id, str) or not target_id:
+            raise ValueError('target image id is required')
+        if not callable(exchange):
+            raise TypeError('exchange must be callable')
+        logical_list = self._validate_logicals(logicals)
+
+        status, value = self._prepare_offer(move_id, target_id, logical_list)
+        if status == 'terminal':
+            return value
+        if status == 'busy':
+            return 'busy'
+        payload = value
+
+        message = self._frame({
+            'proto': MOVE_PROTOCOL,
+            'kind': 'offer',
+            'id': move_id,
+            'src': self._image_id,
+            'dst': target_id,
+            'logicals': logical_list,
+            'data': {str(logical): payload[logical].hex() for logical in logical_list},
+        })
+        reply = exchange(message)
+        response = self._decode_frame(reply)
+        if response.get('id') != move_id:
+            raise ValueError('move response does not match the request id')
+        if response.get('ok'):
+            outcome = response.get('outcome')
+            if outcome == 'moved':
+                self._source_complete(move_id)
+                return 'moved'
+            if outcome == 'cancelled':
+                self._source_cancel(move_id)
+                return 'cancelled'
+            raise ValueError(f'unknown move outcome: {outcome!r}')
+        error_type = response.get('error') or 'RuntimeError'
+        error_message = response.get('message') or 'target rejected the move'
+        self._source_fail(move_id, error_type, error_message)
+        raise self._stored_error(error_type, error_message)
+
+    def accept_move(self, message):
+        """Process one inbound move frame and return the byte answer frame."""
+        try:
+            frame = self._decode_frame(message)
+        except ValueError:
+            raise
+        kind = frame.get('kind')
+        move_id = frame.get('id')
+        if not isinstance(move_id, str) or not MOVE_ID_RE.fullmatch(move_id):
+            raise ValueError('invalid move request id in message')
+        if frame.get('dst') != self._image_id:
+            return self._frame({'proto': MOVE_PROTOCOL, 'id': move_id, 'ok': False,
+                                 'error': 'ValueError',
+                                 'message': 'move message is addressed to another image'})
+        if kind == 'offer':
+            try:
+                return self._accept_offer(frame)
+            except WornOut as exc:
+                return self._frame({'proto': MOVE_PROTOCOL, 'id': move_id, 'ok': False,
+                                     'error': 'WornOut', 'message': str(exc)})
+            except ValueError as exc:
+                return self._frame({'proto': MOVE_PROTOCOL, 'id': move_id, 'ok': False,
+                                     'error': 'ValueError', 'message': str(exc)})
+        if kind == 'cancel':
+            return self._accept_cancel(frame)
+        raise ValueError(f'unknown move message kind: {kind!r}')
+
+    def _accept_offer(self, frame):
+        move_id = frame['id']
+        logicals = self._validate_logicals(frame.get('logicals'))
+        raw_data = frame.get('data')
+        if not isinstance(raw_data, dict) or set(raw_data) != {str(l) for l in logicals}:
+            raise ValueError('move offer data does not cover exactly the group logicals')
+        data = {}
+        for logical in logicals:
+            try:
+                blob = bytes.fromhex(raw_data[str(logical)])
+            except (TypeError, ValueError) as exc:
+                raise ValueError('move offer carries invalid page bytes') from exc
+            if len(blob) != PAGE_SIZE:
+                raise ValueError(f'move offer page {logical} has {len(blob)} bytes')
+            data[logical] = blob
+
+        now = time.time()
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            self._recover(db)
+            inbound = db.execute(
+                'SELECT state FROM move_inbound WHERE id=?', (move_id,)).fetchone()
+            if inbound is not None:
+                # Duplicate/late replay of the same request: replay the original
+                # verdict and never re-apply bytes (the target may have rewritten
+                # the pages after taking ownership).
+                outcome = 'moved' if inbound[0] == 'accepted' else 'cancelled'
+                return self._frame({'proto': MOVE_PROTOCOL, 'id': move_id,
+                                    'ok': True, 'outcome': outcome})
+
+            marks = ','.join('?' for _ in logicals)
+            mapped = db.execute(
+                f'SELECT logical FROM pages WHERE logical IN ({marks}) '
+                'ORDER BY logical', logicals).fetchall()
+            if mapped:
+                raise ValueError(
+                    f'target already maps logical page {mapped[0][0]}')
+            clash = db.execute(
+                f'SELECT 1 FROM transient WHERE logical IN ({marks}) LIMIT 1',
+                logicals).fetchone()
+            if clash is not None:
+                raise ValueError('target has an open batch writing a move group page')
+
+            candidates = [row[0] for row in db.execute('''
+                SELECT id FROM pages
+                WHERE state='live' AND logical IS NULL AND writes < ?
+                  AND id NOT IN (SELECT target FROM transient)
+                  AND id NOT IN (SELECT page FROM batch_wear)
+                  AND id NOT IN (SELECT page FROM retirement)
+                  AND id NOT IN (SELECT spare FROM retirement)
+                ORDER BY writes, id
+            ''', (self.endurance,)).fetchall()]
+            if len(candidates) < len(logicals):
+                raise WornOut(
+                    f'target has {len(candidates)} writable spare page(s) for '
+                    f'{len(logicals)} moving page(s)')
+            carriers = candidates[:len(logicals)]
+            for logical, page in zip(logicals, carriers):
+                db.execute('''UPDATE pages SET logical=?, data=?, writes=writes+1
+                              WHERE id=? AND writes < ?''',
+                           (logical, data[logical], page, self.endurance))
+            db.execute('''INSERT INTO move_inbound(id, source_id, target_id, logicals,
+                                                    state, created_at)
+                          VALUES (?,?,?,?, 'accepted', ?)''',
+                       (move_id, frame.get('src'), self._image_id,
+                        json.dumps(logicals), now))
+            return self._frame({'proto': MOVE_PROTOCOL, 'id': move_id,
+                                'ok': True, 'outcome': 'moved'})
+
+    def _accept_cancel(self, frame):
+        move_id = frame['id']
+        logicals = frame.get('logicals')
+        if not isinstance(logicals, list):
+            logicals = []
+        now = time.time()
+        with closing(self.connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            self._recover(db)
+            inbound = db.execute(
+                'SELECT state FROM move_inbound WHERE id=?', (move_id,)).fetchone()
+            if inbound is None:
+                # Durable tombstone: any offer arriving afterwards (however late
+                # or duplicated) can never make this target take the group.
+                db.execute('''INSERT INTO move_inbound(id, source_id, target_id,
+                                                        logicals, state, created_at)
+                              VALUES (?,?,?,?, 'cancelled', ?)''',
+                           (move_id, frame.get('src'), self._image_id,
+                            json.dumps(logicals), now))
+                outcome = 'cancelled'
+            else:
+                outcome = 'moved' if inbound[0] == 'accepted' else 'cancelled'
+            return self._frame({'proto': MOVE_PROTOCOL, 'id': move_id,
+                                'ok': True, 'outcome': outcome})
+
+    def cancel_move(self, move_id, exchange=None):
+        """Withdraw an initiated handoff, or query it when ``exchange`` is None.
+
+        With a reachable peer the cancel frame is delivered first: a target that
+        has not accepted plants a cancellation tombstone and both sides release
+        the request's occupancy; a target that already accepted settles the
+        handoff as ``"moved"``. Returns ``"cancelled"`` or ``"moved"``; terminal
+        requests replay their original result.
+        """
+        if not isinstance(move_id, str) or not MOVE_ID_RE.fullmatch(move_id):
+            raise ValueError('move request id must be 32 lowercase hex characters')
+        with closing(self.connect()) as db:
+            self._recover(db)
+            record = db.execute(
+                'SELECT target_id, logicals, state, error_type, error_message '
+                'FROM move_requests WHERE id=?', (move_id,)).fetchone()
+        if record is None:
+            raise KeyError(move_id)
+        target_id, logicals_json, state, error_type, error_message = record
+        if state == 'moved':
+            return 'moved'
+        if state == 'cancelled':
+            return 'cancelled'
+        if state == 'failed':
+            raise self._stored_error(error_type, error_message)
+        if exchange is None:
+            return state
+        if not callable(exchange):
+            raise TypeError('exchange must be callable')
+
+        message = self._frame({
+            'proto': MOVE_PROTOCOL,
+            'kind': 'cancel',
+            'id': move_id,
+            'src': self._image_id,
+            'dst': target_id,
+            'logicals': json.loads(logicals_json),
+        })
+        reply = exchange(message)
+        response = self._decode_frame(reply)
+        if response.get('id') != move_id:
+            raise ValueError('move response does not match the request id')
+        if not response.get('ok'):
+            raise self._stored_error(response.get('error') or 'RuntimeError',
+                                     response.get('message') or 'cancel rejected')
+        outcome = response.get('outcome')
+        if outcome == 'moved':
+            # The target committed ownership first; cancellation cannot undo it,
+            # so the source settles the transfer exactly like a success receipt.
+            self._source_complete(move_id)
+            return 'moved'
+        if outcome == 'cancelled':
+            self._source_cancel(move_id)
+            return 'cancelled'
+        raise ValueError(f'unknown cancel outcome: {outcome!r}')
 
 
 class Writer:
@@ -360,6 +869,13 @@ class Writer:
         db = self.db
         db.execute('BEGIN IMMEDIATE')
         try:
+            gate = self.flash._move_gate(db, logical)
+            if gate is not None:
+                kind, request_id = gate
+                if kind == 'moved':
+                    raise Moved(logical, request_id,
+                                self.flash._move_target(db, request_id))
+                raise MovePending(logical, request_id)
             mine = db.execute(
                 'SELECT target,data FROM transient WHERE batch=? AND logical=?',
                 (self.batch_id, logical)).fetchone()
