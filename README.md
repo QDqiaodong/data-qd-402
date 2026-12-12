@@ -36,6 +36,53 @@ Semantics:
 
 `test_move_acceptance_mirror.py` reproduces the full mandated scenario (busy batch, target capacity squeeze with retirement plus an open batch, a withheld first message with sub-two-second unrelated commits, cancel then late delivery, and the accepted-but-receipt-lost kill/recover beat); `test_move_process_mirror.py` exercises the kill-and-resume path across a process pipe.
 
+## Experimental block-erase media
+
+`Flash(path, physical=…, endurance=…, medium=…)` opens the same image against an
+experimental device instead of the emulated per-page store. `medium.block_size`
+is 2–64; physical slots are grouped into consecutive equal blocks from 0 and the
+slot count must be a multiple of the block size (the geometry bounds above still
+apply). `medium.read(slot)` returns 32 bytes or `None` for an erased slot,
+`medium.program(slot, data)` accepts only an erased slot, and
+`medium.erase(block)` blanks a whole block and increments
+`medium.erase_count(block)`; both erase effects persist together. Erasing may
+raise `ConnectionError` before or after it takes effect, and the device keeps
+serving reads and programmes of other blocks meanwhile. Reopen with
+`Flash(path, medium=…)` and the same medium.
+
+Block mode keeps `image_id`, `read`, `layout`, `batch` and `Writer.write`, and
+adds `Writer.discard(logical)`. Within a batch the batch's own last result
+decides value identity; every differing change write returns a programmable slot
+number, programs it once on confirmation and charges one wear unit. Discarding
+an unmapped page is a no-op. A discarded slot cannot be programmed again until
+its whole block is erased, and erasing never resets wear. A rolled-back batch
+publishes no content and programs nothing. Ordinary allocation reuses erased
+slots in least-wear-then-id order within the wear limit and raises `WornOut`
+when none is available. Existing page-mode images reopen unchanged and with
+their old behaviour; the two modes are not interchangeable. Retirement and page
+move entry points raise `NotImplementedError` in block mode; `discard` and
+`reclaim` raise it in page mode.
+
+`Flash.reclaim(block, cycle)` performs the block's `cycle`-th erase (integers,
+counting from 1). Replaying a completed round, including the first success,
+returns `"reclaimed"`; a skipped round or a block with nothing to reclaim raises
+`ValueError`. One reclaim runs per image at a time: a block occupied by an open
+batch, or a call still holding the round, raises `ReclaimBusy`. With in-use
+pages, opening the round needs enough erased writable slots outside the block
+for all of them plus one more, otherwise `WornOut` is raised and the medium is
+untouched. While the round runs, change writes and discards of its logical pages
+raise `ReclaimBusy`, and reads still return the last confirmed bytes. If an
+erase answer is lost while the original call is unresolved, ordinary writes
+never allocate that block's slots. Reopening after a lost answer resumes the
+same round without repeating an erase that already happened; once finished,
+every `layout` carrier holds its logical page's bytes on the device and the
+blanked slots become allocatable again.
+
+`test_block_mode.py` reproduces the two-block, four-slot acceptance scenario in
+both erase-boundary orders, including sub-two-second unrelated commits from
+another process while the erase hangs, resume/retry replays, and the final
+five-slot fill and `WornOut`.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py

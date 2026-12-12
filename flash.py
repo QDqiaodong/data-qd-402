@@ -20,6 +20,10 @@ class WornOut(ValueError):
     pass
 
 
+class ReclaimBusy(RuntimeError):
+    """A block reclaim is in flight, or its block is occupied by a batch."""
+
+
 class MovePending(RuntimeError):
     """A group logical is inside a handoff whose ownership is not settled yet."""
 
@@ -67,13 +71,24 @@ def _owner_alive(pid, start):
 
 
 class Flash:
-    def __init__(self, path, *, physical=None, endurance=None):
+    def __new__(cls, path, *, physical=None, endurance=None, medium=None):
+        # A medium selects the experimental block-erase device model.  The
+        # plain image implementation stays a separate class so neither mode
+        # ever shares the other's recovery or allocation rules.
+        if cls is Flash and medium is not None:
+            from block_mode import BlockFlash
+            return object.__new__(BlockFlash)
+        return super().__new__(cls)
+
+    def __init__(self, path, *, physical=None, endurance=None, medium=None):
+        if medium is not None:
+            raise ValueError('a medium requires the block-mode image')
         self.path = path
         with closing(self.connect()) as db, db:
             if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
                 raise RuntimeError('requires SQLite WAL')
             db.executescript('''
-                CREATE TABLE IF NOT EXISTS geometry (id INTEGER PRIMARY KEY CHECK(id=1), physical INTEGER, endurance INTEGER, image_id TEXT);
+                CREATE TABLE IF NOT EXISTS geometry (id INTEGER PRIMARY KEY CHECK(id=1), physical INTEGER, endurance INTEGER, image_id TEXT, mode TEXT, block_size INTEGER);
                 CREATE TABLE IF NOT EXISTS pages (
                     id INTEGER PRIMARY KEY, writes INTEGER NOT NULL DEFAULT 0,
                     logical INTEGER UNIQUE, data BLOB,
@@ -127,6 +142,10 @@ class Flash:
             geometry_columns = {row[1] for row in db.execute('PRAGMA table_info(geometry)')}
             if 'image_id' not in geometry_columns:
                 db.execute('ALTER TABLE geometry ADD COLUMN image_id TEXT')
+            if 'mode' not in geometry_columns:
+                db.execute("ALTER TABLE geometry ADD COLUMN mode TEXT NOT NULL DEFAULT 'pages'")
+            if 'block_size' not in geometry_columns:
+                db.execute('ALTER TABLE geometry ADD COLUMN block_size INTEGER')
             transient_cols = {row[1] for row in db.execute('PRAGMA table_info(transient)')}
             if transient_cols and 'writes' in transient_cols:
                 if db.execute('SELECT COUNT(*) FROM transient').fetchone()[0]:
@@ -137,20 +156,26 @@ class Flash:
                     target INTEGER NOT NULL, old_page INTEGER, data BLOB NOT NULL,
                     PRIMARY KEY (batch, logical))''')
             db.execute('BEGIN IMMEDIATE')
-            expected = db.execute('SELECT physical,endurance FROM geometry').fetchone()
+            expected = db.execute(
+                'SELECT physical,endurance,mode,block_size FROM geometry').fetchone()
             if physical is None and endurance is None:
                 if expected is None:
                     raise ValueError('missing flash geometry')
+                if expected[2] != 'pages':
+                    raise ValueError('this image uses the block-erase device mode')
             elif (type(physical) is not int or not 2 <= physical <= 4096
                   or type(endurance) is not int or not 1 <= endurance <= 65535):
                 raise ValueError('invalid flash geometry')
             elif expected is None:
-                expected = physical, endurance
-                db.execute('INSERT INTO geometry(id, physical, endurance) VALUES (1,?,?)', expected)
+                expected = physical, endurance, 'pages', None
+                db.execute('INSERT INTO geometry(id, physical, endurance, mode) '
+                           'VALUES (1,?,?,?)', expected[:3])
                 db.executemany('INSERT INTO pages(id) VALUES (?)', ((n,) for n in range(physical)))
-            elif expected != (physical, endurance):
+            elif expected[:2] != (physical, endurance):
                 raise ValueError('flash geometry is immutable')
-            self.physical, self.endurance = expected
+            elif expected[2] != 'pages':
+                raise ValueError('this image uses the block-erase device mode')
+            self.physical, self.endurance = expected[:2]
             image_id = db.execute('SELECT image_id FROM geometry WHERE id=1').fetchone()[0]
             if not image_id:
                 image_id = uuid.uuid4().hex
@@ -230,6 +255,9 @@ class Flash:
     def layout(self):
         with closing(self.connect()) as db:
             return tuple(db.execute('SELECT id,writes,logical FROM pages ORDER BY id'))
+
+    def reclaim(self, block, cycle):
+        raise NotImplementedError('block reclamation requires a block-mode image')
 
     # -- retirement -------------------------------------------------------
 
@@ -749,6 +777,16 @@ class Flash:
 
 
 class Writer:
+    def __new__(cls, flash):
+        # A Writer bound to a block-mode image uses slot-addressed batches; the
+        # slot writer has its own lifecycle so it never runs page-mode recovery.
+        from block_mode import BlockFlash, SlotWriter
+        if cls is Writer and isinstance(flash, BlockFlash):
+            writer = object.__new__(SlotWriter)
+            writer.__init__(flash)
+            return writer
+        return super().__new__(cls)
+
     def __init__(self, flash):
         self.flash = flash
         self.endurance = flash.endurance
@@ -860,6 +898,9 @@ class Writer:
         if row is None:
             raise WornOut('no writable spare page')
         return row[0]
+
+    def discard(self, logical):
+        raise NotImplementedError('discard requires a block-mode image')
 
     def write(self, logical, data):
         if type(logical) is not int or not 0 <= logical < 2**31:
