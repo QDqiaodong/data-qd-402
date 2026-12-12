@@ -11,10 +11,48 @@ A maintainer retires suspected-bad physical pages in resumable steps:
 - `Flash.start_retirement(ids)` registers one non-empty group of unique, currently mapped physical page ids. Each page immediately gets its own writable spare (never a page an open batch occupies); a group is the only one in flight per image, and replaying the same group just reports the state. Insufficient spares raise `WornOut` without changing state.
 - `Flash.retire_one()` copies at most one unoccupied pending page's bytes onto its spare (one unit of wear on the target only) and permanently retires the source; pages occupied by an open batch are skipped.
 - `Flash.retirement()`, `start_retirement()` and `retire_one()` all return `(pending, retired)`: ascending tuples of pages still awaiting retirement and pages permanently retired.
-
 From registration on, a change write to a pending page's logical must land on that page's reserved spare, and confirming it completes the retirement. Ordinary writes never consume reserved spares and fail with `WornOut` when nothing else is writable. If a batch confirmation leaves a pending page without a confirmed mapping, the page retires directly and its unused reserve returns to the free pool. Pending pages, retired pages and copied bytes all survive an image reopen, and retired pages are never allocated again.
 
 Python 3.11 with standard-library SQLite. The synthetic demo interrupts a separate writer during a remap, verifies the old bytes and wear on reopen, commits a replacement and rejects a write after spare exhaustion.
+
+## Concurrent edits
+
+`Flash.begin_edit()` opens a process-local edit; several edits may be open on
+one image at once. An edit exposes `read(logical, offset, length)`,
+`write(logical, offset, data)`, `commit()` and `abort()` over the usual logical
+pages and 32-byte page length. Offsets are zero-based and lengths positive;
+writes must be non-empty `bytes`, ranges may not cross a page, and an edit may
+touch at most 64 distinct logical pages. Invalid parameters raise `ValueError`.
+Only pages readable when the edit opened can be edited; a missing or unservable
+page keeps the `read` error it had then.
+
+Opening an edit freezes the confirmed image: the first read of any page, even
+after another batch has confirmed, returns the bytes in the confirmed view the
+edit started from, overlaid with this edit's own staged writes (a later
+overlapping write wins). Staged writes are invisible to ordinary `read` and
+`layout`. `commit()` merges independent changes: bytes outside the edit's own
+writes keep their latest confirmed values, so edits that touch different bytes
+of one page both survive. Every byte the edit read or wrote participates in the
+conflict check; if a confirmed batch changed any of them since the edit opened,
+even if a later batch restored the old value, `commit()` raises `EditConflict`.
+Only real confirmed byte changes count, so a same-batch revert, an identical
+write, a rollback or a pure carrier swap does not conflict. A touched page that
+became unservable also conflicts.
+
+Confirmation checks the conflict first, then whether an older still-open batch
+has tentatively written any logical page this edit would change (`EditBusy`;
+that batch still finishes by its original page numbers), then capacity
+(`WornOut`). The ordinary allocation rules apply at confirmation time: a
+reserved spare is used for a pending page, otherwise the carrier when it still
+has endurance budget, otherwise the least-worn writable spare, and each actually
+changed logical page is charged one wear unit exactly once. `EditConflict`,
+`EditBusy` and `WornOut` leave no bytes, mapping or wear behind. A successful
+`commit()` returns `None` and takes effect at a single instant. Either outcome of
+`commit()` closes the edit; `abort()` may be called repeatedly, and any read,
+write or commit afterwards raises `RuntimeError`. A process killed before
+commit leaves the image untouched, and an interrupted confirmation leaves either
+the whole edit or the prior state. `begin_edit()` raises `NotImplementedError`
+in block mode; images created before edits existed keep working unchanged.
 
 ## Page move between two images
 

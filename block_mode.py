@@ -216,6 +216,9 @@ class BlockFlash(Flash):
 
     # -- reads / layout ---------------------------------------------------
 
+    def begin_edit(self):
+        raise NotImplementedError('edits are not available in block mode')
+
     def read(self, logical):
         with closing(self.connect()) as db:
             row = db.execute('SELECT id FROM slots WHERE logical=?',

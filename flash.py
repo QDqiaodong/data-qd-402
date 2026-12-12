@@ -14,6 +14,7 @@ _BUSY_TIMEOUT = 5.0
 MOVE_PROTOCOL = 'flash-move/1'
 MOVE_ID_RE = re.compile(r'^[0-9a-f]{32}$')
 MOVE_PAGE_LIMIT = 64
+EDIT_PAGE_LIMIT = 64
 
 
 class WornOut(ValueError):
@@ -42,6 +43,64 @@ class Moved(KeyError):
         self.request_id = request_id
         self.target_id = target_id
         super().__init__(logical)
+
+
+class EditConflict(RuntimeError):
+    """A concurrently confirmed batch changed bytes this edit touched."""
+
+
+class EditBusy(RuntimeError):
+    """An older open batch still has tentative writes for a page this edit wants."""
+
+
+def _zero_diff(value):
+    """Little-endian integer where bit i is set iff byte i of ``value`` is non-zero."""
+    number = int.from_bytes(value, 'little')
+    bits = 0
+    while number:
+        low = number & -number
+        bits |= 1 << (low.bit_length() - 1)
+        number ^= low
+    return bits
+
+
+def _byte_mask_diff(old, new):
+    """Bitmask of bytes that differ between two confirmed page images."""
+    if old is None:
+        return (1 << PAGE_SIZE) - 1
+    old, new = bytes(old), bytes(new)
+    return _zero_diff(bytes(a ^ b for a, b in zip(old, new)))
+
+
+def _prune_history(db):
+    """Keep only change records a still-open edit could need."""
+    row = db.execute('SELECT MIN(start_seq) FROM edits').fetchone()
+    floor = row[0] if row else None
+    if floor is None:
+        db.execute('DELETE FROM page_history')
+    else:
+        db.execute('DELETE FROM page_history WHERE seq <= ?', (floor,))
+
+
+def _record_history(db, changes):
+    """Record one confirmed-change event for a set of (logical, old, new) images.
+
+    Batches that end where they started (or rewrite identical bytes) record
+    nothing, so only genuine confirmed byte changes become conflict evidence.
+    """
+    rows = []
+    for logical, old, new in changes:
+        mask = _byte_mask_diff(old, new)
+        if mask:
+            rows.append((logical, mask))
+    if rows:
+        seq = db.execute('SELECT value FROM history_seq WHERE id=1').fetchone()[0] + 1
+        db.execute('UPDATE history_seq SET value=? WHERE id=1', (seq,))
+        db.executemany(
+            'INSERT INTO page_history(seq,logical,mask) VALUES (?,?,?)',
+            [(seq, logical, mask.to_bytes(PAGE_SIZE, 'little'))
+             for logical, mask in rows])
+    _prune_history(db)
 
 
 def _proc_start(pid):
@@ -134,6 +193,17 @@ class Flash:
                     state TEXT NOT NULL CHECK(state IN ('accepted','cancelled')),
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS edits (
+                    id TEXT PRIMARY KEY, pid INTEGER NOT NULL,
+                    started INTEGER, start_seq INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS page_history (
+                    seq INTEGER NOT NULL, logical INTEGER NOT NULL,
+                    mask BLOB NOT NULL, PRIMARY KEY (seq, logical)
+                );
+                CREATE TABLE IF NOT EXISTS history_seq (
+                    id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL
+                );
             ''')
             # Migrate images created before move support.
             columns = {row[1] for row in db.execute('PRAGMA table_info(pages)')}
@@ -181,6 +251,7 @@ class Flash:
                 image_id = uuid.uuid4().hex
                 db.execute('UPDATE geometry SET image_id=? WHERE id=1', (image_id,))
             self._image_id = image_id
+            db.execute('INSERT OR IGNORE INTO history_seq(id,value) VALUES (1,0)')
             self._recover(db)
 
     def image_id(self):
@@ -202,8 +273,35 @@ class Flash:
             db.executemany('DELETE FROM transient WHERE batch=?', stale)
             db.executemany('DELETE FROM batch_wear WHERE batch=?', stale)
             db.executemany('DELETE FROM batches WHERE id=?', stale)
+        # Edits are process-local views: a dead owner's baseline simply
+        # vanishes, so its commit can never publish anything.
+        stale = [(row[0],) for row in db.execute('SELECT id,pid,started FROM edits')
+                 if not _owner_alive(row[1], row[2])]
+        if stale:
+            db.executemany('DELETE FROM edits WHERE id=?', stale)
+            _prune_history(db)
 
-    # -- batches ----------------------------------------------------------
+    # -- reads ------------------------------------------------------------
+
+    def _read_state(self, db, logical):
+        """('ok', data) | ('moved', request_id) | ('pending', request_id).
+
+        A page without a confirmed mapping raises the usual ``KeyError``.
+        """
+        gate = self._move_gate(db, logical)
+        if gate is not None:
+            return gate
+        row = db.execute('SELECT data FROM pages WHERE logical=?',
+                         (logical,)).fetchone()
+        if row is None:
+            raise KeyError(logical)
+        return ('ok', row[0])
+
+    def begin_edit(self):
+        """Open a process-local edit with a stable, conflict-checked view."""
+        edit = Edit(self)
+        edit._begin()
+        return edit
 
     @contextmanager
     def batch(self):
@@ -237,16 +335,13 @@ class Flash:
 
     def read(self, logical):
         with closing(self.connect()) as db:
-            gate = self._move_gate(db, logical)
-            if gate is not None:
-                kind, request_id = gate
+            state = self._read_state(db, logical)
+            if state[0] != 'ok':
+                kind, request_id = state
                 if kind == 'moved':
                     raise Moved(logical, request_id, self._move_target(db, request_id))
                 raise MovePending(logical, request_id)
-            row = db.execute('SELECT data FROM pages WHERE logical=?', (logical,)).fetchone()
-        if row is None:
-            raise KeyError(logical)
-        return row[0]
+            return state[1]
 
     def _move_target(self, db, request_id):
         row = db.execute('SELECT target_id FROM move_requests WHERE id=?', (request_id,)).fetchone()
@@ -843,11 +938,20 @@ class Writer:
                     'SELECT page,writes FROM batch_wear WHERE batch=?', (self.batch_id,)):
                 db.execute('UPDATE pages SET writes=writes+? WHERE id=?', (writes, page))
             # Publish the final logical mappings.
+            history = []
             for logical, target, old_page, data in db.execute(
                     'SELECT logical,target,old_page,data FROM transient WHERE batch=?',
                     (self.batch_id,)):
                 if old_page is not None and old_page != target:
+                    before = db.execute('SELECT data FROM pages WHERE id=?',
+                                        (old_page,)).fetchone()[0]
                     db.execute('UPDATE pages SET logical=NULL, data=NULL WHERE id=?', (old_page,))
+                elif old_page is not None:
+                    before = db.execute('SELECT data FROM pages WHERE id=?',
+                                        (old_page,)).fetchone()[0]
+                else:
+                    before = None
+                history.append((logical, before, bytes(data)))
                 db.execute('UPDATE pages SET logical=?, data=? WHERE id=?',
                            (logical, data, target))
                 if old_page is not None and old_page != target:
@@ -858,6 +962,7 @@ class Writer:
                         # A confirmed change write onto the reserved spare retires that page.
                         db.execute("UPDATE pages SET state='retired' WHERE id=?", (old_page,))
                         db.execute('DELETE FROM retirement WHERE page=?', (old_page,))
+            _record_history(db, history)
             # A pending page left without a confirmed mapping retires directly and releases
             # its unused reserved spare back into the ordinary free-page pool.
             db.execute("""UPDATE pages SET state='retired'
@@ -974,3 +1079,309 @@ class Writer:
         except BaseException:
             db.execute('ROLLBACK')
             raise
+
+
+class Edit:
+    """A process-local, conflict-checked view of a page-mode flash image.
+
+    Opening an edit freezes the confirmed image as it stands: every page the
+    edit may touch is snapshotted, and later confirmed batches cannot change
+    what this edit reads.  Staged writes live only in this process, so ordinary
+    reads and ``layout`` never see them.  ``commit`` merges the edit's own
+    writes over the latest confirmed bytes of untouched ranges, but refuses the
+    whole edit if any byte it read or wrote has changed since it opened.
+    """
+
+    def __init__(self, flash):
+        self.flash = flash
+        self.endurance = flash.endurance
+        self.db = None
+        self.edit_id = uuid.uuid4().hex
+        self.opened = False
+        self.closed = False
+        # logical -> confirmed bytes captured when the edit opened
+        self.snapshot = {}
+        # logical -> ('moved'|'pending', request_id, target_id)
+        self.gates = {}
+        # logical -> {'base': bytes, 'touched': int bitmask, 'writes': [(offset, bytes)]}
+        self.pages = {}
+
+    # -- lifecycle --------------------------------------------------------
+
+    def _begin(self):
+        self.db = self.flash.connect()
+        deadline = time.monotonic() + _BUSY_TIMEOUT
+        while True:
+            db = self.db
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                self.flash._recover(db)
+                start_seq = db.execute(
+                    'SELECT value FROM history_seq WHERE id=1').fetchone()[0]
+                try:
+                    db.execute(
+                        'INSERT INTO edits(id,pid,started,start_seq) VALUES (?,?,?,?)',
+                        (self.edit_id, os.getpid(), _proc_start(os.getpid()),
+                         start_seq))
+                except sqlite3.IntegrityError:
+                    db.execute('ROLLBACK')
+                    if time.monotonic() >= deadline:
+                        raise sqlite3.OperationalError('database is locked')
+                    time.sleep(0.05)
+                    continue
+                self._start_seq = start_seq
+                self._capture(db)
+                db.execute('COMMIT')
+            except BaseException:
+                db.execute('ROLLBACK')
+                raise
+            self.opened = True
+            return
+
+    def _capture(self, db):
+        """Freeze the readable confirmed image and the move gates it sees."""
+        for logical, state, phase, request_id, target in db.execute('''
+                SELECT ml.logical, r.state, ml.phase, r.id, r.target_id
+                FROM move_logicals ml JOIN move_requests r ON r.id = ml.request_id
+        '''):
+            kind = 'moved' if (state == 'moved' or phase == 'done') else 'pending'
+            self.gates[logical] = (kind, request_id, target)
+        for logical, data in db.execute(
+                "SELECT logical, data FROM pages WHERE logical IS NOT NULL "
+                "AND data IS NOT NULL"):
+            if logical not in self.gates:
+                self.snapshot[logical] = bytes(data)
+
+    def _ensure_open(self):
+        if self.closed:
+            raise RuntimeError('this edit is already closed')
+
+    def _close(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self.opened:
+            try:
+                with closing(self.flash.connect()) as db, db:
+                    db.execute('BEGIN IMMEDIATE')
+                    db.execute('DELETE FROM edits WHERE id=?', (self.edit_id,))
+                    _prune_history(db)
+            except sqlite3.Error:
+                # Closing only drops process-local bookkeeping; a transient
+                # lock must not mask the outcome the caller already saw.
+                pass
+        if self.db is not None:
+            self.db.close()
+
+    # -- validation -------------------------------------------------------
+
+    @staticmethod
+    def _check_logical(logical):
+        if type(logical) is not int or not 0 <= logical < 2**31:
+            raise ValueError('invalid logical page')
+
+    def _page_view(self, logical):
+        """An editable page view, or raise the read error this edit froze."""
+        gate = self.gates.get(logical)
+        if gate is not None:
+            kind, request_id, target = gate
+            if kind == 'moved':
+                raise Moved(logical, request_id, target)
+            raise MovePending(logical, request_id)
+        if logical not in self.snapshot:
+            raise KeyError(logical)
+        return self.pages.get(logical)
+
+    def _new_page(self, logical):
+        if len(self.pages) >= EDIT_PAGE_LIMIT:
+            raise ValueError(
+                f'an edit may touch at most {EDIT_PAGE_LIMIT} logical pages')
+        view = {'base': self.snapshot[logical], 'touched': 0, 'writes': []}
+        self.pages[logical] = view
+        return view
+
+    def _materialize(self, view):
+        data = bytearray(view['base'])
+        for offset, chunk in view['writes']:
+            data[offset:offset + len(chunk)] = chunk
+        return bytes(data)
+
+    # -- public operations ------------------------------------------------
+
+    def read(self, logical, offset, length):
+        """Read through the start-of-edit view, never a later batch's bytes."""
+        self._ensure_open()
+        self._check_logical(logical)
+        if type(offset) is not int or type(length) is not int or length < 1:
+            raise ValueError('offset and length must be integers with length >= 1')
+        if offset < 0 or offset + length > PAGE_SIZE:
+            raise ValueError(f'read range exceeds the {PAGE_SIZE}-byte page')
+        view = self._page_view(logical)
+        if view is None:
+            view = self._new_page(logical)
+        view['touched'] |= ((1 << length) - 1) << offset
+        return self._materialize(view)[offset:offset + length]
+
+    def write(self, logical, offset, data):
+        """Stage ``data`` at ``offset``; a later overlapping write wins."""
+        self._ensure_open()
+        self._check_logical(logical)
+        if type(data) is not bytes or not data:
+            raise ValueError('write data must be a non-empty bytes object')
+        if type(offset) is not int or offset < 0 or offset + len(data) > PAGE_SIZE:
+            raise ValueError(f'write range exceeds the {PAGE_SIZE}-byte page')
+        view = self._page_view(logical)
+        if view is None:
+            view = self._new_page(logical)
+        view['writes'].append((offset, data))
+        view['touched'] |= ((1 << len(data)) - 1) << offset
+
+    def abort(self):
+        """Discard every staged change; safe to call more than once."""
+        self._close()
+
+    # -- commit -----------------------------------------------------------
+
+    def commit(self):
+        """Publish the merged edit atomically, or raise leaving no trace."""
+        self._ensure_open()
+        db = self.db
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            self.flash._recover(db)
+            record = db.execute('SELECT start_seq FROM edits WHERE id=?',
+                                (self.edit_id,)).fetchone()
+            if record is None:
+                raise RuntimeError('this edit is no longer open on this image')
+            start_seq = record[0]
+
+            # 1. Conflicts: any byte this edit touched that a confirmed batch
+            #    changed (even transiently) since the edit opened.
+            changed = []
+            for logical, view in self.pages.items():
+                try:
+                    state = self.flash._read_state(db, logical)
+                except KeyError:
+                    raise EditConflict(
+                        f'logical page {logical} is no longer serviceable') from None
+                if state[0] != 'ok':
+                    raise EditConflict(
+                        f'logical page {logical} is no longer serviceable')
+                current = bytes(state[1])
+                if self._touched_since(db, logical, view['touched'], start_seq):
+                    raise EditConflict(
+                        f'logical page {logical} changed under this edit')
+                candidate = bytearray(current)
+                for offset, chunk in view['writes']:
+                    candidate[offset:offset + len(chunk)] = chunk
+                candidate = bytes(candidate)
+                if candidate != current:
+                    changed.append((logical, current, candidate))
+
+            # 2. Busy: an older open batch still holds tentative writes for any
+            #    logical this edit staged a write on, whether or not the merged
+            #    candidate happens to differ from the current bytes.
+            busy_logicals = {logical for logical, view in self.pages.items()
+                             if view['writes']}
+            for logical in busy_logicals:
+                carrier = db.execute('SELECT id FROM pages WHERE logical=?',
+                                     (logical,)).fetchone()[0]
+                clash = db.execute('''
+                    SELECT 1 FROM transient
+                    WHERE logical=? OR target=? OR old_page=?
+                    UNION ALL
+                    SELECT 1 FROM batch_wear WHERE page=? LIMIT 1
+                ''', (logical, carrier, carrier, carrier)).fetchone()
+                if clash is not None:
+                    raise EditBusy(
+                        f'an open batch still holds logical page {logical}')
+
+            # 3. Capacity and publication.
+            self._allocate_and_publish(db, changed)
+            db.execute('DELETE FROM edits WHERE id=?', (self.edit_id,))
+            _prune_history(db)
+            db.execute('COMMIT')
+        except BaseException:
+            db.execute('ROLLBACK')
+            self._close()
+            raise
+        self._close()
+        return None
+
+    @staticmethod
+    def _touched_since(db, logical, touched, start_seq):
+        if not touched:
+            return False
+        for (mask,) in db.execute(
+                'SELECT mask FROM page_history WHERE logical=? AND seq>?',
+                (logical, start_seq)).fetchall():
+            if int.from_bytes(mask, 'little') & touched:
+                return True
+        return False
+
+    def _allocate_and_publish(self, db, changed):
+        """Apply the ordinary allocation rules to every actually changed page."""
+        endurance = self.endurance
+        plans = []          # (logical, before, candidate, old_page, target)
+        booked = set()
+        for logical, before, candidate in changed:
+            old_page, writes = db.execute(
+                'SELECT id,writes FROM pages WHERE logical=?', (logical,)).fetchone()
+            reserve = db.execute(
+                'SELECT r.spare, q.writes FROM retirement r JOIN pages q ON q.id=r.spare '
+                'WHERE r.page=?', (old_page,)).fetchone()
+            if reserve is not None:
+                if reserve[1] >= endurance:
+                    raise WornOut('reserved spare page reached its endurance limit')
+                target = reserve[0]
+            elif writes < endurance:
+                target = old_page
+            else:
+                target = self._free_spare(db, booked)
+            booked.add(target)
+            plans.append((logical, before, candidate, old_page, target))
+
+        # Nothing has been written yet: only now that capacity is proven do we
+        # charge one wear per actually changed logical page.
+        for _, _, _, _, target in plans:
+            db.execute('UPDATE pages SET writes=writes+1 WHERE id=?', (target,))
+
+        history = []
+        for logical, before, candidate, old_page, target in plans:
+            history.append((logical, before, candidate))
+            if old_page != target:
+                db.execute('UPDATE pages SET logical=NULL, data=NULL WHERE id=?',
+                           (old_page,))
+                reserve = db.execute(
+                    'SELECT 1 FROM retirement WHERE page=? AND spare=?',
+                    (old_page, target)).fetchone()
+                if reserve is not None:
+                    # A confirmed change write onto the reserved spare retires it.
+                    db.execute("UPDATE pages SET state='retired' WHERE id=?", (old_page,))
+                    db.execute('DELETE FROM retirement WHERE page=?', (old_page,))
+            db.execute('UPDATE pages SET logical=?, data=? WHERE id=?',
+                       (logical, candidate, target))
+        # A pending page left without a confirmed mapping retires directly and
+        # releases its unused reserved spare back into the free-page pool.
+        db.execute("""UPDATE pages SET state='retired'
+                      WHERE id IN (SELECT page FROM retirement) AND logical IS NULL""")
+        db.execute('DELETE FROM retirement WHERE page IN '
+                   "(SELECT id FROM pages WHERE state='retired')")
+        _record_history(db, history)
+
+    def _free_spare(self, db, booked):
+        excluded = tuple(booked) or (-1,)
+        marks = ','.join('?' for _ in excluded)
+        row = db.execute(f'''
+            SELECT id FROM pages
+            WHERE state='live' AND logical IS NULL AND writes < ?
+              AND id NOT IN (SELECT target FROM transient)
+              AND id NOT IN (SELECT page FROM batch_wear)
+              AND id NOT IN (SELECT page FROM retirement)
+              AND id NOT IN (SELECT spare FROM retirement)
+              AND id NOT IN ({marks})
+            ORDER BY writes, id LIMIT 1
+        ''', (self.endurance,) + excluded).fetchone()
+        if row is None:
+            raise WornOut('no writable spare page')
+        return row[0]
